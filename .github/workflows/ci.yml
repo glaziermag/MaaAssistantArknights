@@ -265,7 +265,8 @@ jobs:
   ubuntu:
     name: Build for Ubuntu (${{ matrix.arch }})
     needs: meta
-    runs-on: ubuntu-latest
+    # ubuntu-26.04 compiles C code for x86-64-v3 by default, and the CLI then crashes on CPUs without AVX (#19519)
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
         arch: [aarch64, x86_64]
