@@ -4,40 +4,7 @@ on:
     branches: [probe-19519]
   workflow_dispatch:
 jobs:
-  cli:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, ubuntu-26.04]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          show-progress: false
-      - name: Fetch maa-cli
-        run: bash ./.github/scripts/sync-optional-submodules.sh --init --depth 1 src/maa-cli
-      - name: Setup cross compile toolchains for CLI
-        uses: ./src/maa-cli/.github/actions/setup
-        with:
-          target_arch: x86_64
-      - name: Toolchain facts
-        run: |
-          cat /etc/os-release | grep VERSION_ID
-          echo "image: $ImageOS $ImageVersion"
-          gcc --version | head -1
-          gcc -Q --help=target | grep -E '^\s+-march=' || true
-          rustc --version
-      - name: Build CLI (same command as ci.yml)
-        working-directory: src/maa-cli
-        run: |
-          cargo build --release --locked --package maa-cli --features git2/vendored-openssl
-          cp -v target/$CARGO_BUILD_TARGET/release/maa $GITHUB_WORKSPACE/maa-built-${{ matrix.os }}
-      - uses: actions/upload-artifact@v7
-        with:
-          name: maa-built-${{ matrix.os }}
-          path: maa-built-${{ matrix.os }}
   test:
-    needs: cli
     runs-on: ubuntu-24.04
     container: ubuntu:26.04
     steps:
@@ -45,35 +12,28 @@ jobs:
         run: |
           apt-get update -qq
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq qemu-user binutils curl ca-certificates >/dev/null
-          echo "container apt variant:"; apt-config dump | grep -i variant || echo "(none = baseline)"
-          qemu-x86_64 --version | head -1
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: maa-built-*
-          merge-multiple: true
       - name: Official release binaries
         run: |
-          for t in v6.21.4 v6.23.5; do
+          for t in v6.23.3 v6.23.5; do
             curl -sSL -o rel.tgz "https://github.com/MaaAssistantArknights/MaaAssistantArknights/releases/download/$t/MAA-$t-linux-x86_64.tar.gz"
-            m=$(tar tzf rel.tgz | grep -E '(^|/)maa$' | head -1)
-            tar xzf rel.tgz "$m"; mv "$m" "maa-release-$t"; rm rel.tgz
+            mkdir -p rel-$t && tar xzf rel.tgz -C rel-$t && rm rel.tgz
           done
-          chmod +x maa-*; ls -l maa-*
+          ls rel-v6.23.5 | head -20
       - name: Inspect and run under qemu
         shell: bash
         run: |
           set +e
-          for b in maa-release-v6.21.4 maa-release-v6.23.5 maa-built-ubuntu-24.04 maa-built-ubuntu-26.04; do
-            echo "================ $b"
+          for t in v6.23.3 v6.23.5; do
+            b=rel-$t/maa
+            echo "================ $t"
             echo "gcc in .comment: $(readelf -p .comment $b | grep -o 'GCC: ([^)]*) [0-9.]*' | sort -u | tr '\n' ' ')"
-            echo "ISA note: $(readelf -n $b | grep -i 'ISA needed' | sed 's/^ *//')"
-            echo "max GLIBC: $(objdump -T $b | grep -o 'GLIBC_2\.[0-9]*' | sort -uV | tail -1)"
             objdump -d --no-show-raw-insn $b > dis.txt
-            echo "vfmadd*: $(grep -c -E '\svfn?m(add|sub)' dis.txt)  ymm operands: $(grep -c '%ymm' dis.txt)"
-            sym=$(nm $b | grep -o '[A-Za-z0-9_]*OPENSSL_cpuid_setup$' | head -1)
-            echo "cpuid_setup symbol: $sym"
-            objdump -d --disassemble=$sym $b | grep -E '\s(v?movd|vpxor|vmovdqa|vzeroupper)\s' | head -3
-            timeout 30 qemu-x86_64 -cpu Westmere ./$b --version; echo "rc(Westmere --version)=$?"
-            timeout 60 qemu-x86_64 -cpu Westmere ./$b hot-update > out.txt 2>&1; rc=$?; tail -3 out.txt; echo "rc(Westmere hot-update)=$rc"
-            timeout 60 qemu-x86_64 -cpu max ./$b hot-update > out.txt 2>&1; rc=$?; tail -3 out.txt; echo "rc(max hot-update)=$rc"
+            echo "vfmadd: $(grep -c 'vfmadd' dis.txt)  vmovd: $(grep -c -P '\tvmovd ' dis.txt)  ymm: $(grep -c '%ymm' dis.txt)"
+            sym=$(nm $b | grep -o '[A-Za-z0-9_]*ring_core[A-Za-z0-9_]*OPENSSL_cpuid_setup$' | head -1)
+            echo "ring cpuid symbol: $sym"
+            objdump -d --no-show-raw-insn --disassemble=$sym $b | grep -P '\t(v?movd|vpxor|vzeroupper)\s' | head -3
+            (cd rel-$t && timeout 90 qemu-x86_64 -cpu Westmere ./maa roguelike Sami --batch > ../out.txt 2>&1); rc=$?
+            tail -4 out.txt; echo "rc(Westmere roguelike)=$rc"
+            (cd rel-$t && timeout 90 qemu-x86_64 -cpu max ./maa roguelike Sami --batch > ../out.txt 2>&1); rc=$?
+            tail -4 out.txt; echo "rc(max roguelike)=$rc"
           done
